@@ -327,6 +327,9 @@ export class WorkflowBuilderAgent {
 			conversationHistory: session?.conversationEntries,
 		});
 
+		// collectedText is only used for the direct-reply session entry (the else
+		// branch below). It collects all text chunks for simplicity, but the value
+		// is only consumed when neither buildExecuted nor assistantSummary is set.
 		const collectedText: string[] = [];
 		let iterResult = await gen.next();
 		while (!iterResult.done) {

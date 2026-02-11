@@ -658,7 +658,73 @@ describe('PlanningAgent', () => {
 	});
 
 	// -----------------------------------------------------------------------
-	// Test 14: Priority — buildExecuted beats assistantSummary
+	// Test 14: buildWorkflow throws → error propagates to consumer
+	// -----------------------------------------------------------------------
+	it('should propagate errors from buildWorkflow to the consumer', async () => {
+		const response = new AIMessage({
+			content: '',
+			tool_calls: [
+				{
+					id: 'tc-err-1',
+					name: 'build_workflow',
+					args: { instructions: 'Build it' },
+				},
+			],
+		});
+
+		const llm = createMockLlm(response);
+		const handler = createMockAssistantHandler();
+		const buildError = new Error('Build failed: internal error');
+
+		const failingBuildWorkflow = async function* () {
+			throw buildError;
+		};
+
+		const agent = new PlanningAgent({
+			llm,
+			assistantHandler: handler,
+			buildWorkflow: failingBuildWorkflow as unknown as ReturnType<typeof createMockBuildWorkflow>,
+		});
+
+		await expect(
+			collectGenerator(agent.run({ payload: createMockPayload(), userId: 'user-1' })),
+		).rejects.toThrow('Build failed: internal error');
+	});
+
+	// -----------------------------------------------------------------------
+	// Test 15: assistantHandler.execute() throws → error propagates to consumer
+	// -----------------------------------------------------------------------
+	it('should propagate errors from assistantHandler.execute() to the consumer', async () => {
+		const response = new AIMessage({
+			content: '',
+			tool_calls: [
+				{
+					id: 'tc-err-2',
+					name: 'ask_assistant',
+					args: { query: 'Help me' },
+				},
+			],
+		});
+
+		const llm = createMockLlm(response);
+		const handlerError = new Error('Assistant service unavailable');
+		const handler = {
+			execute: jest.fn().mockRejectedValue(handlerError),
+		} as unknown as AssistantHandler;
+
+		const agent = new PlanningAgent({
+			llm,
+			assistantHandler: handler,
+			buildWorkflow: createMockBuildWorkflow(),
+		});
+
+		await expect(
+			collectGenerator(agent.run({ payload: createMockPayload(), userId: 'user-1' })),
+		).rejects.toThrow('Assistant service unavailable');
+	});
+
+	// -----------------------------------------------------------------------
+	// Test 16: Priority — buildExecuted beats assistantSummary
 	// -----------------------------------------------------------------------
 	it('should prioritize build_workflow over ask_assistant in outcome', async () => {
 		const builderChunk: StreamOutput = {

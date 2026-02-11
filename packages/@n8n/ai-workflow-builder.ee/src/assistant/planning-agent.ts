@@ -3,19 +3,23 @@ import type { AIMessageChunk, BaseMessage } from '@langchain/core/messages';
 import { HumanMessage, SystemMessage, ToolMessage } from '@langchain/core/messages';
 import type { Logger } from '@n8n/backend-common';
 
-import { prompt } from '@/prompts/builder';
-import type { StreamChunk, StreamOutput } from '@/types/streaming';
-
 import { ASK_ASSISTANT_TOOL } from './ask-assistant.tool';
 import type { AssistantHandler } from './assistant-handler';
 import { BUILD_WORKFLOW_TOOL } from './build-workflow.tool';
-import { type ConversationEntry, entryToString } from '../code-builder/utils/code-builder-session';
-import type { ChatPayload } from '../workflow-builder-agent';
 import type { StreamWriter } from './types';
+import type { ChatPayload } from '../workflow-builder-agent';
+
+import { prompt } from '@/prompts/builder';
+import type { StreamChunk, StreamOutput } from '@/types/streaming';
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+type PlanningConversationEntry =
+	| { type: 'build-request'; message: string }
+	| { type: 'assistant-exchange'; userQuery: string; assistantSummary: string }
+	| { type: 'plan'; userQuery: string; plan: string };
 
 export interface PlanningAgentConfig {
 	llm: BaseChatModel;
@@ -33,9 +37,15 @@ export interface PlanningAgentParams {
 	userId: string;
 	abortSignal?: AbortSignal;
 	sdkSessionId?: string;
-	conversationHistory?: ConversationEntry[];
+	conversationHistory?: PlanningConversationEntry[];
 }
 
+/**
+ * Public return type from `PlanningAgent.run()`.
+ * Intentionally mirrors `PlanningAgentState` today. Kept separate so that
+ * internal-only fields (e.g. iteration counters) can be added to the state
+ * later without leaking through the public API.
+ */
 export interface PlanningAgentOutcome {
 	sdkSessionId?: string;
 	assistantSummary?: string;
@@ -45,7 +55,8 @@ export interface PlanningAgentOutcome {
 /** Result of dispatching a single tool call */
 interface ToolResult {
 	content: string;
-	terminal?: boolean;
+	/** When true, exit the agent loop immediately — don't send the result back to the LLM. */
+	endLoop?: boolean;
 }
 
 /** Mutable state tracked across agent loop iterations */
@@ -69,7 +80,7 @@ const MAX_ITERATIONS = 10;
 const PLANNING_PROMPT = prompt()
 	.section(
 		'role',
-		`You are a routing agent for the n8n workflow builder.
+		`You are a planning agent for the n8n workflow builder.
 You have tools available. Use them when appropriate, or respond directly if neither tool fits.
 
 Rules:
@@ -128,9 +139,22 @@ export class PlanningAgent {
 		}
 		const llmWithTools = this.llm.bindTools([ASK_ASSISTANT_TOOL, BUILD_WORKFLOW_TOOL]);
 
+		const conversationEntryToString = (entry: PlanningConversationEntry): string => {
+			switch (entry.type) {
+				case 'build-request':
+					return entry.message;
+				case 'assistant-exchange':
+					return `[Help] Q: ${entry.userQuery} → A: ${entry.assistantSummary}`;
+				case 'plan':
+					return `[Plan] Q: ${entry.userQuery} → ${entry.plan}`;
+			}
+		};
+
 		let systemContent = PLANNING_PROMPT;
 		if (conversationHistory && conversationHistory.length > 0) {
-			const lines = conversationHistory.map((e, i) => `${i + 1}. ${entryToString(e)}`);
+			const lines = conversationHistory.map((entry, index) => {
+				return `${index + 1}. ${conversationEntryToString(entry)}`;
+			});
 			systemContent += `\n\nConversation history:\n${lines.join('\n')}`;
 		}
 
@@ -152,8 +176,10 @@ export class PlanningAgent {
 
 			const toolCalls = response.tool_calls ?? [];
 
-			// No tool call -> natural termination (text response)
 			if (toolCalls.length === 0) {
+				this.logger?.debug('[PlanningAgent] No tool call, responding with text', {
+					iteration,
+				});
 				const text = typeof response.content === 'string' ? response.content : '';
 				if (text) {
 					yield this.wrapChunk({
@@ -166,8 +192,11 @@ export class PlanningAgent {
 				break;
 			}
 
-			// Process tool calls — loop is tool-agnostic
 			for (const toolCall of toolCalls) {
+				this.logger?.debug('[PlanningAgent] Tool called', {
+					toolName: toolCall.name,
+					iteration,
+				});
 				const toolCallId = toolCall.id ?? `tc-${iteration}`;
 				const result = yield* this.executeToolWithStreaming(toolCall, ctx, state);
 
@@ -178,7 +207,7 @@ export class PlanningAgent {
 					}),
 				);
 
-				if (result.terminal) {
+				if (result.endLoop) {
 					return this.getOutcome(state);
 				}
 			}
@@ -201,6 +230,11 @@ export class PlanningAgent {
 	 * Generic bridge: starts a tool, drains its streaming queue concurrently,
 	 * and yields chunks as they arrive. Tool-agnostic — all tool knowledge
 	 * lives in executeTool().
+	 *
+	 * The bridge is strictly needed for callback-based tools (`ask_assistant`,
+	 * where the writer callback pushes chunks). For generator-based tools
+	 * (`build_workflow`) the bridge adds minimal overhead but keeps all tools
+	 * on a single uniform path, making it trivial to add future tools.
 	 */
 	private async *executeToolWithStreaming(
 		toolCall: { name: string; args: Record<string, unknown> },
@@ -236,6 +270,8 @@ export class PlanningAgent {
 			}
 		}
 
+		// Re-throws if executeTool() errored, after any partial chunks have been
+		// drained and yielded by the while-loop above.
 		return await toolPromise;
 	}
 
@@ -303,11 +339,15 @@ export class PlanningAgent {
 			}
 
 			case 'build_workflow': {
+				// We pass the original payload (not toolCall.args.instructions) because
+				// CodeWorkflowBuilder.chat() needs full context (workflow state, feature
+				// flags, etc.). The LLM's `instructions` field serves as chain-of-thought
+				// for the routing decision and is useful in LangSmith traces.
 				for await (const chunk of this.buildWorkflow(ctx.payload, ctx.userId, ctx.abortSignal)) {
 					enqueue(chunk);
 				}
 				state.buildExecuted = true;
-				return { content: 'Workflow built.', terminal: true };
+				return { content: 'Workflow built.', endLoop: true };
 			}
 
 			default:
