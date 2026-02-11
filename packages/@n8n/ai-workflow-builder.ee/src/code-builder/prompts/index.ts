@@ -14,6 +14,7 @@ import type { PlanOutput } from '../../types/planning';
 import { formatPlanAsText } from '../../utils/plan-helpers';
 import type { ExpressionValue } from '../../workflow-builder-agent';
 import { formatCodeWithLineNumbers } from '../handlers/text-editor-handler';
+import { type ConversationEntry, entryToString } from '../utils/code-builder-session';
 import { SDK_IMPORT_STATEMENT } from '../utils/extract-code';
 
 /**
@@ -709,8 +710,8 @@ When validation passes, stop calling tools.
  * History context for multi-turn conversations
  */
 export interface HistoryContext {
-	/** Previous user messages in this session */
-	userMessages: string[];
+	/** Typed conversation entries in this session */
+	conversationEntries: ConversationEntry[];
 	/** Compacted summary of older conversations (if any) */
 	previousSummary?: string;
 }
@@ -777,11 +778,11 @@ export function buildCodeBuilderPrompt(
 		);
 	}
 
-	// 2. Previous user requests (raw messages for recent context)
-	if (historyContext?.userMessages && historyContext.userMessages.length > 0) {
+	// 2. Previous user requests (typed entries for recent context)
+	if (historyContext?.conversationEntries && historyContext.conversationEntries.length > 0) {
 		userMessageParts.push('<previous_requests>');
-		historyContext.userMessages.forEach((msg, i) => {
-			userMessageParts.push(`${i + 1}. ${escapeCurlyBrackets(msg)}`);
+		historyContext.conversationEntries.forEach((entry, i) => {
+			userMessageParts.push(`${i + 1}. ${escapeCurlyBrackets(entryToString(entry))}`);
 		});
 		userMessageParts.push('</previous_requests>');
 	}
