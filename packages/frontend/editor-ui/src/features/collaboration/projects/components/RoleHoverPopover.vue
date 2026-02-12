@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Role } from '@n8n/permissions';
-import { N8nButton, N8nText, N8nTooltip } from '@n8n/design-system';
+import { N8nButton, N8nIcon, N8nText, N8nTooltip } from '@n8n/design-system';
 import { useI18n } from '@n8n/i18n';
 import { computed } from 'vue';
 import { useRouter } from 'vue-router';
@@ -119,9 +119,7 @@ const onButtonClick = () => {
 				</N8nText>
 				<N8nButton type="tertiary" size="small" :class="$style.actionButton" @click="onButtonClick">
 					{{ buttonText }}
-					<template #append>
-						<span :class="$style.externalIcon">↗</span>
-					</template>
+					<N8nIcon icon="external-link" size="xsmall" :class="$style.externalIcon" />
 				</N8nButton>
 			</div>
 		</template>
